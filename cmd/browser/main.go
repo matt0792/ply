@@ -14,14 +14,14 @@ func main() {
 	baseRadius := flag.Float64("radius", 0.05, "base splat radius")
 	isDebug := flag.Bool("debug", false, "print debug stats")
 	fullScreen := flag.Bool("fullscreen", false, "start the program in fullscreen mode")
-	useVertices := flag.Bool("vertices", true, "render vertices instead of points")
+	useVertices := flag.Bool("pixels", false, "render pixels")
 	flag.Parse()
 
 	opts := []viewer.WindowOpt{
 		viewer.WithZBins(*zBins),
 		viewer.WithBaseRadius(float32(*baseRadius)),
 		viewer.WithDebug(*isDebug),
-		viewer.WithVertices(*useVertices),
+		viewer.WithVertices(!*useVertices),
 	}
 
 	b := viewer.NewBrowser(*dirPath, opts...)

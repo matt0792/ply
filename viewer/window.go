@@ -21,6 +21,9 @@ var (
 	defaultHeight = 480
 )
 
+const maxVerticesPerBatch = 65532
+const maxQuadsPerBatch = maxVerticesPerBatch / 4
+
 const maxRadius = 20
 
 type Vec3 struct{ X, Y, Z float32 }
@@ -34,6 +37,10 @@ type projected struct {
 
 type circleSpan struct{ dy, dxMin, dxMax int }
 
+type vertexWorker struct {
+	vertices []ebiten.Vertex
+}
+
 type Window struct {
 	splats []ply.Splat
 	pixels []byte
@@ -46,10 +53,13 @@ type Window struct {
 
 	circleSpans [maxRadius + 1][]circleSpan
 
-	splatTex    *ebiten.Image
-	vertices    []ebiten.Vertex
-	indices     []uint16
-	vertexCount uint16
+	splatTex *ebiten.Image
+	vertices []ebiten.Vertex
+	indices  []uint16
+	workers  []vertexWorker
+
+	occupancy []uint64
+	survivors []int
 
 	orbit *OrbitController
 	fps   *FPSController
@@ -109,7 +119,21 @@ func NewWindow(splats []ply.Splat, opts ...WindowOpt) *Window {
 		opt(w)
 	}
 
-	w.splatTex = makeCircleTexture(64, true)
+	w.splatTex = makeCircleTexture(32, false)
+	w.workers = make([]vertexWorker, runtime.NumCPU())
+
+	w.vertices = make([]ebiten.Vertex, maxVerticesPerBatch)
+	w.indices = make([]uint16, maxQuadsPerBatch*6)
+	for j := 0; j < maxQuadsPerBatch; j++ {
+		base := uint16(j * 4)
+		off := j * 6
+		w.indices[off+0] = base + 0
+		w.indices[off+1] = base + 1
+		w.indices[off+2] = base + 2
+		w.indices[off+3] = base + 0
+		w.indices[off+4] = base + 2
+		w.indices[off+5] = base + 3
+	}
 
 	for r := 1; r <= maxRadius; r++ {
 		r2 := r * r
@@ -204,6 +228,10 @@ func (w *Window) Update() error {
 		}
 	}
 
+	if inpututil.IsKeyJustPressed(ebiten.KeyM) {
+		w.useVertices = !w.useVertices
+	}
+
 	w.ctrl.Update(w.width, w.height)
 	return nil
 }
@@ -247,6 +275,8 @@ func (w *Window) Draw(screen *ebiten.Image) {
 	}
 	projTime := time.Since(projStart)
 
+	// TODO can we get rid of bins? it's only used here
+	// maybe combine w smth?
 	// depth
 	binStart := time.Now()
 	var minZ, maxZ float32
@@ -292,6 +322,36 @@ func (w *Window) Draw(screen *ebiten.Image) {
 		}
 		w.bins[b] = append(w.bins[b], i)
 	}
+	gridWords := (w.width*w.height + 63) / 64
+	if cap(w.occupancy) < gridWords {
+		w.occupancy = make([]uint64, gridWords)
+	} else {
+		w.occupancy = w.occupancy[:gridWords]
+		clear(w.occupancy)
+	}
+
+	w.survivors = w.survivors[:0]
+
+	for b := w.numBins - 1; b >= 0; b-- {
+		for _, i := range w.bins[b] {
+			p := w.projs[i]
+			if p.sx < 0 || p.sx >= w.width || p.sy < 0 || p.sy >= w.height {
+				continue
+			}
+			cell := p.sy*w.width + p.sx
+			word := cell >> 6
+			mask := uint64(1) << uint(cell&63)
+			if w.occupancy[word]&mask != 0 {
+				continue
+			}
+			w.occupancy[word] |= mask
+			w.survivors = append(w.survivors, i)
+		}
+	}
+
+	for i, j := 0, len(w.survivors)-1; i < j; i, j = i+1, j-1 {
+		w.survivors[i], w.survivors[j] = w.survivors[j], w.survivors[i]
+	}
 	binTime := time.Since(binStart)
 
 	// draw in bin order
@@ -310,14 +370,19 @@ func (w *Window) Draw(screen *ebiten.Image) {
 		w.avgBin = time.Duration(float64(w.avgBin)*(1-alpha) + float64(binTime)*alpha)
 		w.avgDraw = time.Duration(float64(w.avgDraw)*(1-alpha) + float64(drawTime)*alpha)
 
-		modeStr := "ORBIT"
+		modeStr := "orbit"
 		if w.ctrl == w.fps {
-			modeStr = "FPS"
+			modeStr = "fp"
+		}
+		rendererStr := "vertices"
+		if !w.useVertices {
+			rendererStr = "pixels"
 		}
 		if time.Since(w.lastDebugUpdate) > 400*time.Millisecond {
 			w.debugStr = fmt.Sprintf(
-				"%.1f %s count: %d, proj: %s, bin: %s, draw: %s",
-				ebiten.ActualFPS(), modeStr, len(w.splats),
+				"fps: %.1f\ncam: %s, renderer: %s\ncount: %d, drawn: %d, proj: %s, bin: %s, draw: %s",
+				ebiten.ActualFPS(), modeStr,
+				rendererStr, len(w.splats), len(w.survivors),
 				w.avgProj.Round(time.Microsecond),
 				w.avgBin.Round(time.Microsecond),
 				w.avgDraw.Round(time.Microsecond),
@@ -337,57 +402,60 @@ func (w *Window) Layout(outsideWidth, outsideHeight int) (int, int) {
 	return outsideWidth, outsideHeight
 }
 
-const maxVerticesPerBatch = 65532
-
 func (w *Window) drawVerticesTriangles(screen *ebiten.Image) {
-	w.vertices = w.vertices[:0]
-	w.indices = w.indices[:0]
-	w.vertexCount = 0
-
-	flush := func() {
-		if len(w.indices) == 0 {
-			return
-		}
-		screen.DrawTriangles(w.vertices, w.indices, w.splatTex, nil)
-		w.vertices = w.vertices[:0]
-		w.indices = w.indices[:0]
-		w.vertexCount = 0
+	n := len(w.survivors)
+	if n == 0 {
+		return
 	}
-
 	texW, texH := float32(w.splatTex.Bounds().Dx()), float32(w.splatTex.Bounds().Dy())
+	numWorkers := len(w.workers)
+	chunk := (n + numWorkers - 1) / numWorkers
 
-	for b := 0; b < w.numBins; b++ {
-		for _, i := range w.bins[b] {
-			p := w.projs[i]
-			if p.sx+p.radius < 0 || p.sx-p.radius >= w.width ||
-				p.sy+p.radius < 0 || p.sy-p.radius >= w.height {
-				continue
+	var wg sync.WaitGroup
+	for k := 0; k < numWorkers; k++ {
+		lo := k * chunk
+		hi := lo + chunk
+		if hi > n {
+			hi = n
+		}
+		if lo >= hi {
+			continue
+		}
+		wg.Add(1)
+		go func(k, lo, hi int) {
+			defer wg.Done()
+			verts := w.workers[k].vertices[:0]
+			for _, i := range w.survivors[lo:hi] {
+				p := w.projs[i]
+				r := float32(w.colors[i*3+0]) / 255
+				g := float32(w.colors[i*3+1]) / 255
+				bl := float32(w.colors[i*3+2]) / 255
+				half := float32(p.radius)
+				x0, y0 := float32(p.sx)-half, float32(p.sy)-half
+				x1, y1 := float32(p.sx)+half, float32(p.sy)+half
+				verts = append(verts,
+					ebiten.Vertex{DstX: x0, DstY: y0, SrcX: 0, SrcY: 0, ColorR: r, ColorG: g, ColorB: bl, ColorA: 1},
+					ebiten.Vertex{DstX: x1, DstY: y0, SrcX: texW, SrcY: 0, ColorR: r, ColorG: g, ColorB: bl, ColorA: 1},
+					ebiten.Vertex{DstX: x1, DstY: y1, SrcX: texW, SrcY: texH, ColorR: r, ColorG: g, ColorB: bl, ColorA: 1},
+					ebiten.Vertex{DstX: x0, DstY: y1, SrcX: 0, SrcY: texH, ColorR: r, ColorG: g, ColorB: bl, ColorA: 1},
+				)
 			}
+			w.workers[k].vertices = verts
+		}(k, lo, hi)
+	}
+	wg.Wait()
 
-			if int(w.vertexCount) >= maxVerticesPerBatch {
-				flush()
+	for k := 0; k < numWorkers; k++ {
+		verts := w.workers[k].vertices
+		for start := 0; start < len(verts); start += maxVerticesPerBatch {
+			end := start + maxVerticesPerBatch
+			if end > len(verts) {
+				end = len(verts)
 			}
-
-			r := float32(w.colors[i*3+0]) / 255
-			g := float32(w.colors[i*3+1]) / 255
-			bl := float32(w.colors[i*3+2]) / 255
-
-			half := float32(p.radius)
-			x0, y0 := float32(p.sx)-half, float32(p.sy)-half
-			x1, y1 := float32(p.sx)+half, float32(p.sy)+half
-
-			w.vertices = append(w.vertices,
-				ebiten.Vertex{DstX: x0, DstY: y0, SrcX: 0, SrcY: 0, ColorR: r, ColorG: g, ColorB: bl, ColorA: 1},
-				ebiten.Vertex{DstX: x1, DstY: y0, SrcX: texW, SrcY: 0, ColorR: r, ColorG: g, ColorB: bl, ColorA: 1},
-				ebiten.Vertex{DstX: x1, DstY: y1, SrcX: texW, SrcY: texH, ColorR: r, ColorG: g, ColorB: bl, ColorA: 1},
-				ebiten.Vertex{DstX: x0, DstY: y1, SrcX: 0, SrcY: texH, ColorR: r, ColorG: g, ColorB: bl, ColorA: 1},
-			)
-			vc := w.vertexCount
-			w.indices = append(w.indices, vc, vc+1, vc+2, vc, vc+2, vc+3)
-			w.vertexCount += 4
+			quads := (end - start) / 4
+			screen.DrawTriangles(verts[start:end], w.indices[:quads*6], w.splatTex, nil)
 		}
 	}
-	flush()
 }
 
 func (w *Window) drawVerticesPixels() {
@@ -408,42 +476,40 @@ func (w *Window) drawVerticesPixels() {
 		wg.Add(1)
 		go func(yLo, yHi int) {
 			defer wg.Done()
-			for b := 0; b < w.numBins; b++ {
-				for _, i := range w.bins[b] {
-					p := w.projs[i]
-					if p.sx+p.radius < 0 || p.sx-p.radius >= w.width ||
-						p.sy+p.radius < 0 || p.sy-p.radius >= w.height {
+			for _, i := range w.survivors {
+				p := w.projs[i]
+				if p.sx+p.radius < 0 || p.sx-p.radius >= w.width ||
+					p.sy+p.radius < 0 || p.sy-p.radius >= w.height {
+					continue
+				}
+				if p.sy+p.radius < yLo || p.sy-p.radius >= yHi {
+					continue
+				}
+
+				r := w.colors[i*3+0]
+				g := w.colors[i*3+1]
+				bl := w.colors[i*3+2]
+
+				for _, s := range w.circleSpans[p.radius] {
+					py := p.sy + s.dy
+					if py < yLo || py >= yHi {
 						continue
 					}
-					if p.sy+p.radius < yLo || p.sy-p.radius >= yHi {
-						continue
+					dxLo, dxHi := s.dxMin, s.dxMax
+					if p.sx+dxLo < 0 {
+						dxLo = -p.sx
 					}
-
-					r := w.colors[i*3+0]
-					g := w.colors[i*3+1]
-					bl := w.colors[i*3+2]
-
-					for _, s := range w.circleSpans[p.radius] {
-						py := p.sy + s.dy
-						if py < yLo || py >= yHi {
-							continue
-						}
-						dxLo, dxHi := s.dxMin, s.dxMax
-						if p.sx+dxLo < 0 {
-							dxLo = -p.sx
-						}
-						if p.sx+dxHi >= w.width {
-							dxHi = w.width - 1 - p.sx
-						}
-						rowBase := py * stride
-						for dx := dxLo; dx <= dxHi; dx++ {
-							idx := rowBase + (p.sx+dx)*4
-							pixel := w.pixels[idx : idx+4 : idx+4]
-							pixel[0] = r
-							pixel[1] = g
-							pixel[2] = bl
-							pixel[3] = 0xff
-						}
+					if p.sx+dxHi >= w.width {
+						dxHi = w.width - 1 - p.sx
+					}
+					rowBase := py * stride
+					for dx := dxLo; dx <= dxHi; dx++ {
+						idx := rowBase + (p.sx+dx)*4
+						pixel := w.pixels[idx : idx+4 : idx+4]
+						pixel[0] = r
+						pixel[1] = g
+						pixel[2] = bl
+						pixel[3] = 0xff
 					}
 				}
 			}

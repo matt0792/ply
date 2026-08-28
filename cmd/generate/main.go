@@ -10,7 +10,7 @@ import (
 	"github.com/matt0792/ply/ply"
 )
 
-const resolutionScale = 3.0
+const resolutionScale = 4.0
 
 func main() {
 	outDir := flag.String("out", "testdata", "output directory")
