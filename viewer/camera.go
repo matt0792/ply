@@ -1,21 +1,17 @@
-package main
+package viewer
 
 import "math"
 
-// Camera is the interface both modes satisfy. The renderer calls Prepare
-// once per frame to get a Projector holding all values constant across the
-// frame, then calls Project on that Projector for every splat.
+// renderer calls Prepare once per frame to get a Projector holding all values constant across the frame
 type Camera interface {
-	Prepare() Projector
+	Prepare(screenW, screenH int) Projector
 }
 
-// Projector holds a frame's worth of precomputed camera state so the
-// per-splat call is as cheap as possible.
+// Projector holds a frames worth of precomputed camera state
 type Projector interface {
 	Project(p Vec3) (screenX, screenY int, depth float32, radiusScale float32, visible bool)
 }
 
-// OrbitCamera rotates the world around the origin and projects orthographically.
 type OrbitCamera struct {
 	RotX, RotY float32
 	Zoom       float32
@@ -25,28 +21,30 @@ type OrbitCamera struct {
 type orbitProjector struct {
 	cosY, sinY, cosX, sinX float32
 	zoom, panX, panY       float32
+	halfW, halfH           float32
 }
 
-func (c *OrbitCamera) Prepare() Projector {
+func (c *OrbitCamera) Prepare(screenW, screenH int) Projector {
 	return &orbitProjector{
-		cosY: float32(math.Cos(float64(c.RotY))),
-		sinY: float32(math.Sin(float64(c.RotY))),
-		cosX: float32(math.Cos(float64(c.RotX))),
-		sinX: float32(math.Sin(float64(c.RotX))),
-		zoom: c.Zoom,
-		panX: c.PanX,
-		panY: c.PanY,
+		cosY:  float32(math.Cos(float64(c.RotY))),
+		sinY:  float32(math.Sin(float64(c.RotY))),
+		cosX:  float32(math.Cos(float64(c.RotX))),
+		sinX:  float32(math.Sin(float64(c.RotX))),
+		zoom:  c.Zoom,
+		panX:  c.PanX,
+		panY:  c.PanY,
+		halfW: float32(screenW) / 2,
+		halfH: float32(screenH) / 2,
 	}
 }
 
 func (o *orbitProjector) Project(p Vec3) (int, int, float32, float32, bool) {
 	rx, ry, rz := rotatePoint(p.X, p.Y, p.Z, o.cosX, o.sinX, o.cosY, o.sinY)
-	return int(rx*o.zoom + o.panX + screenWidth/2),
-		int(ry*o.zoom + o.panY + screenHeight/2),
+	return int(rx*o.zoom + o.panX + o.halfW),
+		int(ry*o.zoom + o.panY + o.halfH),
 		rz, 1.0, true
 }
 
-// FPSCamera has a position in the world and looks along yaw/pitch.
 type FPSCamera struct {
 	Pos        Vec3
 	Yaw, Pitch float32 // radians
@@ -60,9 +58,10 @@ type fpsProjector struct {
 	sinPitch, cosPitch float32
 	focal              float32
 	negNearPlane       float32
+	halfW, halfH       int
 }
 
-func (c *FPSCamera) Prepare() Projector {
+func (c *FPSCamera) Prepare(screenW, screenH int) Projector {
 	return &fpsProjector{
 		posX:         c.Pos.X,
 		posY:         c.Pos.Y,
@@ -71,8 +70,10 @@ func (c *FPSCamera) Prepare() Projector {
 		cosYaw:       float32(math.Cos(float64(c.Yaw))),
 		sinPitch:     float32(math.Sin(float64(c.Pitch))),
 		cosPitch:     float32(math.Cos(float64(c.Pitch))),
-		focal:        float32(screenHeight) / (2 * float32(math.Tan(float64(c.FOV)/2))),
+		focal:        float32(screenH) / (2 * float32(math.Tan(float64(c.FOV)/2))),
 		negNearPlane: -c.NearPlane,
+		halfW:        screenW / 2,
+		halfH:        screenH / 2,
 	}
 }
 
@@ -89,7 +90,6 @@ func (f *fpsProjector) Project(p Vec3) (int, int, float32, float32, bool) {
 	z2 := -y1*f.sinPitch + z1*f.cosPitch
 	x2 := x1
 
-	// Camera looks toward -Z; anything with z2 >= -nearPlane is behind or too close.
 	if z2 >= f.negNearPlane {
 		return 0, 0, 0, 0, false
 	}
@@ -99,7 +99,5 @@ func (f *fpsProjector) Project(p Vec3) (int, int, float32, float32, bool) {
 	sx := x2 * scale
 	sy := y2 * scale
 
-	// depth: z2 is negative for visible points; more negative = farther.
-	// Ascending z2 order = far to near.
-	return int(sx) + screenWidth/2, int(sy) + screenHeight/2, z2, scale / 100, true
+	return int(sx) + f.halfW, int(sy) + f.halfH, z2, scale / 100, true
 }

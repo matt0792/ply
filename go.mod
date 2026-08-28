@@ -1,4 +1,4 @@
-module github.com/matt0792/phys
+module github.com/matt0792/ply
 
 go 1.25.0
 

@@ -1,4 +1,4 @@
-package main
+package viewer
 
 import (
 	"math"
@@ -6,8 +6,34 @@ import (
 	"github.com/hajimehoshi/ebiten/v2"
 )
 
+type updateWrapper struct {
+	ebiten.Game
+	fn func() error
+}
+
+func (uw *updateWrapper) Update() error {
+	if err := uw.fn(); err != nil {
+		return err
+	}
+
+	return uw.Game.Update()
+}
+
+func WrapESC(g ebiten.Game) ebiten.Game {
+	return &updateWrapper{
+		Game: g,
+		fn: func() error {
+			if ebiten.IsKeyPressed(ebiten.KeyEscape) {
+				return ebiten.Termination
+			}
+
+			return nil
+		},
+	}
+}
+
 type CameraController interface {
-	Update()
+	Update(screenW, screenH int)
 	Camera() Camera
 }
 
@@ -24,15 +50,18 @@ func NewOrbitController(cam *OrbitCamera) *OrbitController {
 
 func (c *OrbitController) Camera() Camera { return c.cam }
 
-func (c *OrbitController) Update() {
+func (c *OrbitController) Update(screenW, screenH int) {
+	halfW := float32(screenW) / 2
+	halfH := float32(screenH) / 2
+
 	_, wheelY := ebiten.Wheel()
 	if wheelY != 0 {
 		mx, my := ebiten.CursorPosition()
-		worldX := (float32(mx) - c.cam.PanX - screenWidth/2) / c.cam.Zoom
-		worldY := (float32(my) - c.cam.PanY - screenHeight/2) / c.cam.Zoom
+		worldX := (float32(mx) - c.cam.PanX - halfW) / c.cam.Zoom
+		worldY := (float32(my) - c.cam.PanY - halfH) / c.cam.Zoom
 		c.cam.Zoom *= float32(math.Pow(1.1, wheelY))
-		c.cam.PanX = float32(mx) - worldX*c.cam.Zoom - screenWidth/2
-		c.cam.PanY = float32(my) - worldY*c.cam.Zoom - screenHeight/2
+		c.cam.PanX = float32(mx) - worldX*c.cam.Zoom - halfW
+		c.cam.PanY = float32(my) - worldY*c.cam.Zoom - halfH
 	}
 
 	if ebiten.IsKeyPressed(ebiten.KeyA) {
@@ -79,7 +108,10 @@ func NewFPSController(cam *FPSCamera) *FPSController {
 
 func (c *FPSController) Camera() Camera { return c.cam }
 
-func (c *FPSController) Update() {
+func (c *FPSController) Update(screenW, screenH int) {
+	_ = screenW
+	_ = screenH
+
 	mx, my := ebiten.CursorPosition()
 	if !c.seeded {
 		c.lastMX, c.lastMY = mx, my
