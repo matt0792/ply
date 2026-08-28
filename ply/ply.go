@@ -14,14 +14,15 @@ import (
 
 type PLY struct {
 	Header Header
-	Splats []Splat
+	Splats Splats
 }
 
 func Parse(rd io.Reader) (*PLY, error) {
 	reader := bufio.NewReader(rd)
 
-	h := Header{}
-	h.Properties = []Property{}
+	h := Header{
+		Properties: []Property{},
+	}
 
 	firstLine, err := reader.ReadString('\n')
 	if err != nil || strings.TrimSpace(firstLine) != "ply" {

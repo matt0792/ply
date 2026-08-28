@@ -14,15 +14,31 @@ type Browser struct {
 
 	currentIdx int
 	paths      []string
+
+	opts []WindowOpt
 }
 
-func NewBrowser(dirPath string) *Browser {
+func NewBrowser(path string, opts ...WindowOpt) *Browser {
+	if path == "" {
+		log.Fatal("empty path")
+	}
+
 	b := &Browser{
 		currentIdx: 0,
 		paths:      []string{},
+		opts:       opts,
 	}
 
-	files, err := os.ReadDir(dirPath)
+	// single file
+	if filepath.Ext(path) == ".ply" {
+		b.paths = append(b.paths, path)
+
+		b.setWindow(path)
+
+		return b
+	}
+
+	files, err := os.ReadDir(path)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -32,18 +48,14 @@ func NewBrowser(dirPath string) *Browser {
 			continue
 		}
 
-		b.paths = append(b.paths, filepath.Join(dirPath, file.Name()))
+		b.paths = append(b.paths, filepath.Join(path, file.Name()))
 	}
 
 	if len(b.paths) == 0 {
-		log.Fatal("no .ply files found in " + dirPath)
+		log.Fatal("no .ply files found in " + path)
 	}
 
-	w, err := Open(b.paths[0])
-	if err != nil {
-		log.Fatal(err)
-	}
-	b.Window = w
+	b.setWindow(b.paths[0])
 
 	return b
 }
@@ -68,12 +80,16 @@ func (b *Browser) Update() error {
 	}
 
 	if shouldCycle {
-		w, err := Open(b.paths[b.currentIdx])
-		if err != nil {
-			return err
-		}
-		b.Window = w
+		b.setWindow(b.paths[b.currentIdx])
 	}
 
 	return b.Window.Update()
+}
+
+func (b *Browser) setWindow(path string) {
+	w, err := Open(path, b.opts...)
+	if err != nil {
+		log.Fatal(err)
+	}
+	b.Window = w
 }

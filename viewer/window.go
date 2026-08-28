@@ -3,8 +3,11 @@ package viewer
 import (
 	"bytes"
 	"fmt"
+	"image"
 	"math"
 	"os"
+	"runtime"
+	"sync"
 	"time"
 
 	"github.com/hajimehoshi/ebiten/v2"
@@ -29,16 +32,24 @@ type projected struct {
 	visible bool
 }
 
+type circleSpan struct{ dy, dxMin, dxMax int }
+
 type Window struct {
 	splats []ply.Splat
 	pixels []byte
 	colors []byte
 
-	bins       [][]int
-	numBins    int
-	baseRadius float32
+	bins    [][]int
+	numBins int
 
 	projs []projected
+
+	circleSpans [maxRadius + 1][]circleSpan
+
+	splatTex    *ebiten.Image
+	vertices    []ebiten.Vertex
+	indices     []uint16
+	vertexCount uint16
 
 	orbit *OrbitController
 	fps   *FPSController
@@ -49,6 +60,10 @@ type Window struct {
 	avgProj, avgBin, avgDraw time.Duration
 	debugStr                 string
 	lastDebugUpdate          time.Time
+
+	baseRadius  float32
+	isDebug     bool
+	useVertices bool
 }
 
 type WindowOpt func(w *Window)
@@ -65,6 +80,18 @@ func WithBaseRadius(radius float32) WindowOpt {
 	}
 }
 
+func WithDebug(isDebug bool) WindowOpt {
+	return func(w *Window) {
+		w.isDebug = isDebug
+	}
+}
+
+func WithVertices(useVertices bool) WindowOpt {
+	return func(w *Window) {
+		w.useVertices = useVertices
+	}
+}
+
 func NewWindow(splats []ply.Splat, opts ...WindowOpt) *Window {
 	sw, sh := 640, 480
 
@@ -72,13 +99,26 @@ func NewWindow(splats []ply.Splat, opts ...WindowOpt) *Window {
 		pixels:     make([]byte, sw*sh*4),
 		splats:     splats,
 		numBins:    256,
-		baseRadius: 0.01,
+		baseRadius: 0.05,
 		width:      defaultWidth,
 		height:     defaultHeight,
+		isDebug:    false,
 	}
 
 	for _, opt := range opts {
 		opt(w)
+	}
+
+	w.splatTex = makeCircleTexture(64, true)
+
+	for r := 1; r <= maxRadius; r++ {
+		r2 := r * r
+		spans := make([]circleSpan, 0, 2*r+1)
+		for dy := -r; dy <= r; dy++ {
+			dxMax := int(math.Sqrt(float64(r2 - dy*dy)))
+			spans = append(spans, circleSpan{dy, -dxMax, dxMax})
+		}
+		w.circleSpans[r] = spans
 	}
 
 	w.bins = make([][]int, w.numBins)
@@ -134,6 +174,7 @@ func NewWindow(splats []ply.Splat, opts ...WindowOpt) *Window {
 	w.orbit = NewOrbitController(orbitCam)
 	w.fps = NewFPSController(fpsCam)
 	w.ctrl = w.orbit
+	ebiten.SetCursorMode(ebiten.CursorModeVisible)
 	return w
 }
 
@@ -190,12 +231,12 @@ func (w *Window) Draw(screen *ebiten.Image) {
 	projStart := time.Now()
 	for i, sp := range w.splats {
 		p := Vec3{sp.Position[0], sp.Position[1], sp.Position[2]}
-		sx, sy, depth, rScale, ok := ptor.Project(p)
-		if !ok {
+		sx, sy, depth, rScale, visible := ptor.Project(p)
+		if !visible {
 			w.projs[i] = projected{visible: false}
 			continue
 		}
-		r := int(w.baseRadius * rScale * 200)
+		r := int(w.baseRadius * rScale)
 		if r < 1 {
 			r = 1
 		}
@@ -255,73 +296,36 @@ func (w *Window) Draw(screen *ebiten.Image) {
 
 	// draw in bin order
 	drawStart := time.Now()
-	for b := 0; b < w.numBins; b++ {
-		for _, i := range w.bins[b] {
-			p := w.projs[i]
-			if p.sx+p.radius < 0 || p.sx-p.radius >= w.width ||
-				p.sy+p.radius < 0 || p.sy-p.radius >= w.height {
-				continue
-			}
-
-			r := w.colors[i*3+0]
-			g := w.colors[i*3+1]
-			bl := w.colors[i*3+2]
-			r2 := p.radius * p.radius
-
-			for dy := -p.radius; dy <= p.radius; dy++ {
-				py := p.sy + dy
-				if py < 0 || py >= w.height {
-					continue
-				}
-				dy2 := dy * dy
-				if dy2 > r2 {
-					continue
-				}
-				// half-width of the circle at this row
-				dxMax := int(math.Sqrt(float64(r2 - dy2)))
-				dxLo, dxHi := -dxMax, dxMax
-				// clip to screen
-				if p.sx+dxLo < 0 {
-					dxLo = -p.sx
-				}
-				if p.sx+dxHi >= w.width {
-					dxHi = w.width - 1 - p.sx
-				}
-				rowBase := py * w.width * 4
-				for dx := dxLo; dx <= dxHi; dx++ {
-					idx := rowBase + (p.sx+dx)*4
-					pixel := w.pixels[idx : idx+4 : idx+4]
-					pixel[0] = r
-					pixel[1] = g
-					pixel[2] = bl
-				}
-			}
-		}
+	if w.useVertices {
+		w.drawVerticesTriangles(screen)
+	} else {
+		w.drawVerticesPixels()
+		screen.WritePixels(w.pixels)
 	}
-
 	drawTime := time.Since(drawStart)
 
-	const alpha = 0.1
-	w.avgProj = time.Duration(float64(w.avgProj)*(1-alpha) + float64(projTime)*alpha)
-	w.avgBin = time.Duration(float64(w.avgBin)*(1-alpha) + float64(binTime)*alpha)
-	w.avgDraw = time.Duration(float64(w.avgDraw)*(1-alpha) + float64(drawTime)*alpha)
+	if w.isDebug {
+		const alpha = 0.1
+		w.avgProj = time.Duration(float64(w.avgProj)*(1-alpha) + float64(projTime)*alpha)
+		w.avgBin = time.Duration(float64(w.avgBin)*(1-alpha) + float64(binTime)*alpha)
+		w.avgDraw = time.Duration(float64(w.avgDraw)*(1-alpha) + float64(drawTime)*alpha)
 
-	screen.WritePixels(w.pixels)
-	modeStr := "ORBIT"
-	if w.ctrl == w.fps {
-		modeStr = "FPS"
+		modeStr := "ORBIT"
+		if w.ctrl == w.fps {
+			modeStr = "FPS"
+		}
+		if time.Since(w.lastDebugUpdate) > 400*time.Millisecond {
+			w.debugStr = fmt.Sprintf(
+				"%.1f %s count: %d, proj: %s, bin: %s, draw: %s",
+				ebiten.ActualFPS(), modeStr, len(w.splats),
+				w.avgProj.Round(time.Microsecond),
+				w.avgBin.Round(time.Microsecond),
+				w.avgDraw.Round(time.Microsecond),
+			)
+			w.lastDebugUpdate = time.Now()
+		}
+		ebitenutil.DebugPrint(screen, w.debugStr)
 	}
-	if time.Since(w.lastDebugUpdate) > 400*time.Millisecond {
-		w.debugStr = fmt.Sprintf(
-			"%.1f %s count: %d, proj: %s, bin: %s, draw: %s",
-			ebiten.ActualFPS(), modeStr, len(w.splats),
-			w.avgProj.Round(time.Microsecond),
-			w.avgBin.Round(time.Microsecond),
-			w.avgDraw.Round(time.Microsecond),
-		)
-		w.lastDebugUpdate = time.Now()
-	}
-	ebitenutil.DebugPrint(screen, w.debugStr)
 }
 
 func (w *Window) Layout(outsideWidth, outsideHeight int) (int, int) {
@@ -331,6 +335,121 @@ func (w *Window) Layout(outsideWidth, outsideHeight int) (int, int) {
 		w.pixels = make([]byte, outsideWidth*outsideHeight*4)
 	}
 	return outsideWidth, outsideHeight
+}
+
+const maxVerticesPerBatch = 65532
+
+func (w *Window) drawVerticesTriangles(screen *ebiten.Image) {
+	w.vertices = w.vertices[:0]
+	w.indices = w.indices[:0]
+	w.vertexCount = 0
+
+	flush := func() {
+		if len(w.indices) == 0 {
+			return
+		}
+		screen.DrawTriangles(w.vertices, w.indices, w.splatTex, nil)
+		w.vertices = w.vertices[:0]
+		w.indices = w.indices[:0]
+		w.vertexCount = 0
+	}
+
+	texW, texH := float32(w.splatTex.Bounds().Dx()), float32(w.splatTex.Bounds().Dy())
+
+	for b := 0; b < w.numBins; b++ {
+		for _, i := range w.bins[b] {
+			p := w.projs[i]
+			if p.sx+p.radius < 0 || p.sx-p.radius >= w.width ||
+				p.sy+p.radius < 0 || p.sy-p.radius >= w.height {
+				continue
+			}
+
+			if int(w.vertexCount) >= maxVerticesPerBatch {
+				flush()
+			}
+
+			r := float32(w.colors[i*3+0]) / 255
+			g := float32(w.colors[i*3+1]) / 255
+			bl := float32(w.colors[i*3+2]) / 255
+
+			half := float32(p.radius)
+			x0, y0 := float32(p.sx)-half, float32(p.sy)-half
+			x1, y1 := float32(p.sx)+half, float32(p.sy)+half
+
+			w.vertices = append(w.vertices,
+				ebiten.Vertex{DstX: x0, DstY: y0, SrcX: 0, SrcY: 0, ColorR: r, ColorG: g, ColorB: bl, ColorA: 1},
+				ebiten.Vertex{DstX: x1, DstY: y0, SrcX: texW, SrcY: 0, ColorR: r, ColorG: g, ColorB: bl, ColorA: 1},
+				ebiten.Vertex{DstX: x1, DstY: y1, SrcX: texW, SrcY: texH, ColorR: r, ColorG: g, ColorB: bl, ColorA: 1},
+				ebiten.Vertex{DstX: x0, DstY: y1, SrcX: 0, SrcY: texH, ColorR: r, ColorG: g, ColorB: bl, ColorA: 1},
+			)
+			vc := w.vertexCount
+			w.indices = append(w.indices, vc, vc+1, vc+2, vc, vc+2, vc+3)
+			w.vertexCount += 4
+		}
+	}
+	flush()
+}
+
+func (w *Window) drawVerticesPixels() {
+	stride := w.width * 4
+	numWorkers := runtime.NumCPU()
+	stripH := (w.height + numWorkers - 1) / numWorkers
+
+	var wg sync.WaitGroup
+	for k := 0; k < numWorkers; k++ {
+		yLo := k * stripH
+		yHi := yLo + stripH
+		if yHi > w.height {
+			yHi = w.height
+		}
+		if yLo >= yHi {
+			continue
+		}
+		wg.Add(1)
+		go func(yLo, yHi int) {
+			defer wg.Done()
+			for b := 0; b < w.numBins; b++ {
+				for _, i := range w.bins[b] {
+					p := w.projs[i]
+					if p.sx+p.radius < 0 || p.sx-p.radius >= w.width ||
+						p.sy+p.radius < 0 || p.sy-p.radius >= w.height {
+						continue
+					}
+					if p.sy+p.radius < yLo || p.sy-p.radius >= yHi {
+						continue
+					}
+
+					r := w.colors[i*3+0]
+					g := w.colors[i*3+1]
+					bl := w.colors[i*3+2]
+
+					for _, s := range w.circleSpans[p.radius] {
+						py := p.sy + s.dy
+						if py < yLo || py >= yHi {
+							continue
+						}
+						dxLo, dxHi := s.dxMin, s.dxMax
+						if p.sx+dxLo < 0 {
+							dxLo = -p.sx
+						}
+						if p.sx+dxHi >= w.width {
+							dxHi = w.width - 1 - p.sx
+						}
+						rowBase := py * stride
+						for dx := dxLo; dx <= dxHi; dx++ {
+							idx := rowBase + (p.sx+dx)*4
+							pixel := w.pixels[idx : idx+4 : idx+4]
+							pixel[0] = r
+							pixel[1] = g
+							pixel[2] = bl
+							pixel[3] = 0xff
+						}
+					}
+				}
+			}
+		}(yLo, yHi)
+	}
+	wg.Wait()
 }
 
 func convertColor(f float32) byte {
@@ -344,14 +463,36 @@ func convertColor(f float32) byte {
 	return byte(val * 255)
 }
 
-func rotatePoint(x, y, z, cosX, sinX, cosY, sinY float32) (float32, float32, float32) {
-	xRotY := x*cosY + z*sinY
-	yRotY := y
-	zRotY := -x*sinY + z*cosY
+func makeCircleTexture(size int, soft bool) *ebiten.Image {
+	rgba := image.NewRGBA(image.Rect(0, 0, size, size))
+	center := float64(size-1) / 2
+	radius := float64(size) / 2
+	for y := 0; y < size; y++ {
+		for x := 0; x < size; x++ {
+			dx := float64(x) - center
+			dy := float64(y) - center
+			d := math.Sqrt(dx*dx+dy*dy) / radius
 
-	finalX := xRotY
-	finalY := yRotY*cosX - zRotY*sinX
-	finalZ := yRotY*sinX + zRotY*cosX
+			var a float64
+			if soft {
+				if d < 1 {
+					a = 1 - d*d
+				}
+			} else {
+				if d <= 1 {
+					a = 1
+				}
+			}
 
-	return finalX, finalY, finalZ
+			v := byte(a * 255)
+			i := (y*size + x) * 4
+			rgba.Pix[i+0] = v
+			rgba.Pix[i+1] = v
+			rgba.Pix[i+2] = v
+			rgba.Pix[i+3] = v
+		}
+	}
+	img := ebiten.NewImage(size, size)
+	img.WritePixels(rgba.Pix)
+	return img
 }

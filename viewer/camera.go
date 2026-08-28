@@ -42,7 +42,7 @@ func (o *orbitProjector) Project(p Vec3) (int, int, float32, float32, bool) {
 	rx, ry, rz := rotatePoint(p.X, p.Y, p.Z, o.cosX, o.sinX, o.cosY, o.sinY)
 	return int(rx*o.zoom + o.panX + o.halfW),
 		int(ry*o.zoom + o.panY + o.halfH),
-		rz, 1.0, true
+		rz, o.zoom, true
 }
 
 type FPSCamera struct {
@@ -99,5 +99,17 @@ func (f *fpsProjector) Project(p Vec3) (int, int, float32, float32, bool) {
 	sx := x2 * scale
 	sy := y2 * scale
 
-	return int(sx) + f.halfW, int(sy) + f.halfH, z2, scale / 100, true
+	return int(sx) + f.halfW, int(sy) + f.halfH, z2, scale, true
+}
+
+func rotatePoint(x, y, z, cosX, sinX, cosY, sinY float32) (float32, float32, float32) {
+	xRotY := x*cosY + z*sinY
+	yRotY := y
+	zRotY := -x*sinY + z*cosY
+
+	finalX := xRotY
+	finalY := yRotY*cosX - zRotY*sinX
+	finalZ := yRotY*sinX + zRotY*cosX
+
+	return finalX, finalY, finalZ
 }
