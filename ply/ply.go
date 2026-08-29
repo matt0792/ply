@@ -101,6 +101,111 @@ func Parse(rd io.Reader) (*PLY, error) {
 	}, nil
 }
 
+func StreamDownsample(rd io.Reader, n int) (*PLY, error) {
+	reader := bufio.NewReader(rd)
+
+	h := Header{
+		Properties: []Property{},
+	}
+
+	firstLine, err := reader.ReadString('\n')
+	if err != nil || strings.TrimSpace(firstLine) != "ply" {
+		return nil, errors.New("not ply")
+	}
+
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			return nil, err
+		}
+
+		line = strings.TrimSpace(line)
+		if line == "end_header" || len(line) == 0 {
+			break
+		}
+
+		parts := strings.Fields(line)
+		switch parts[0] {
+		case "format":
+			h.Format = Format{
+				Encoding: parts[1],
+				Version:  parts[2],
+			}
+		case "element":
+			num, err := strconv.Atoi(parts[2])
+			if err != nil {
+				return nil, err
+			}
+			h.VertexElement = num
+		case "property":
+			h.Properties = append(h.Properties, Property{
+				Type: parts[1],
+				Name: parts[2],
+			})
+		}
+	}
+
+	stride := 0
+	offsets := map[string]offsetType{}
+
+	for _, v := range h.Properties {
+		size, err := sizeOf(v.Type)
+		if err != nil {
+			return nil, err
+		}
+
+		offsets[v.Name] = offsetType{offset: stride, typeName: v.Type}
+		stride += size
+	}
+
+	var isLittleEndian bool
+	if strings.Contains(h.Format.Encoding, "little_endian") {
+		isLittleEndian = true
+	} else if strings.Contains(h.Format.Encoding, "big_endian") {
+		isLittleEndian = false
+	} else {
+		return nil, fmt.Errorf("unsupported format encoding: %s", h.Format.Encoding)
+	}
+
+	if n > h.VertexElement {
+		n = h.VertexElement
+	}
+	if n < 0 {
+		n = 0
+	}
+
+	reservoir := make([]Splat, 0, n)
+	splatBuffer := make([]byte, stride)
+
+	for i := 0; i < h.VertexElement; i++ {
+		_, err := io.ReadFull(reader, splatBuffer)
+		if err != nil {
+			return nil, err
+		}
+
+		splat := parseSplat(splatBuffer, offsets, isLittleEndian)
+
+		if i < n {
+			reservoir = append(reservoir, splat)
+			continue
+		}
+
+		j := rand.IntN(i + 1)
+		if j < n {
+			reservoir[j] = splat
+		}
+	}
+
+	return &PLY{
+		Header: Header{
+			Format:        h.Format,
+			VertexElement: len(reservoir),
+			Properties:    h.Properties,
+		},
+		Splats: reservoir,
+	}, nil
+}
+
 func (p *PLY) WriteTo(w io.Writer) (int64, error) {
 	bw := bufio.NewWriter(w)
 	cw := &countingWriter{w: bw}

@@ -133,9 +133,12 @@ func (c *FPSController) Update(screenW, screenH int) {
 		c.cam.Pitch = -pitchLimit
 	}
 
-	speed := float32(0.1)
+	speed := float32(0.05)
 	if ebiten.IsKeyPressed(ebiten.KeyShift) {
-		speed *= 4
+		speed *= 6
+	}
+	if ebiten.IsKeyPressed(ebiten.KeyN) {
+		speed *= 30
 	}
 
 	sinYaw := float32(math.Sin(float64(c.cam.Yaw)))
