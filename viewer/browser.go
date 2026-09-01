@@ -16,9 +16,11 @@ type Browser struct {
 	paths      []string
 
 	opts []WindowOpt
+
+	maxSize int
 }
 
-func NewBrowser(path string, opts ...WindowOpt) *Browser {
+func NewBrowser(path string, maxSize int, opts ...WindowOpt) *Browser {
 	if path == "" {
 		log.Fatal("empty path")
 	}
@@ -27,6 +29,7 @@ func NewBrowser(path string, opts ...WindowOpt) *Browser {
 		currentIdx: 0,
 		paths:      []string{},
 		opts:       opts,
+		maxSize:    maxSize,
 	}
 
 	// single file
@@ -62,7 +65,7 @@ func NewBrowser(path string, opts ...WindowOpt) *Browser {
 
 func (b *Browser) Update() error {
 	if b.Window == nil {
-		w, err := Open(b.paths[b.currentIdx%len(b.paths)])
+		w, err := Open(b.paths[b.currentIdx%len(b.paths)], b.maxSize)
 		if err != nil {
 			return err
 		}
@@ -87,7 +90,7 @@ func (b *Browser) Update() error {
 }
 
 func (b *Browser) setWindow(path string) {
-	w, err := Open(path, b.opts...)
+	w, err := Open(path, b.maxSize, b.opts...)
 	if err != nil {
 		log.Fatal(err)
 	}

@@ -1,7 +1,6 @@
 package viewer
 
 import (
-	"bytes"
 	"fmt"
 	"image"
 	"math"
@@ -24,18 +23,13 @@ var (
 const maxVerticesPerBatch = 65532
 const maxQuadsPerBatch = maxVerticesPerBatch / 4
 
-const maxRadius = 20
-
 type Vec3 struct{ X, Y, Z float32 }
 
 type projected struct {
-	sx, sy int
-	depth  float32
-	// radius  int
+	sx, sy  int
+	depth   float32
 	visible bool
 }
-
-// type circleSpan struct{ dy, dxMin, dxMax int }
 
 type vertexWorker struct {
 	vertices []ebiten.Vertex
@@ -53,9 +47,7 @@ type Window struct {
 	colors []byte
 	covs   []cov3
 
-	// bins    [][]int
-	numBins int
-
+	numBins     int
 	sorted      []int
 	binCounts   []int
 	projBins    []int32
@@ -83,9 +75,7 @@ type Window struct {
 
 	cullEnabled bool
 
-	// baseRadius  float32
 	isDebug bool
-	// useVertices bool
 }
 
 type WindowOpt func(w *Window)
@@ -96,32 +86,19 @@ func WithZBins(count int) WindowOpt {
 	}
 }
 
-// func WithBaseRadius(radius float32) WindowOpt {
-// 	return func(w *Window) {
-// 		w.baseRadius = radius
-// 	}
-// }
-
 func WithDebug(isDebug bool) WindowOpt {
 	return func(w *Window) {
 		w.isDebug = isDebug
 	}
 }
 
-// func WithVertices(useVertices bool) WindowOpt {
-// 	return func(w *Window) {
-// 		w.useVertices = useVertices
-// 	}
-// }
-
 func NewWindow(splats []ply.Splat, opts ...WindowOpt) *Window {
 	sw, sh := 640, 480
 
 	w := &Window{
-		pixels:  make([]byte, sw*sh*4),
-		splats:  splats,
-		numBins: 256,
-		// baseRadius: 0.0001,
+		pixels:      make([]byte, sw*sh*4),
+		splats:      splats,
+		numBins:     256,
 		width:       defaultWidth,
 		height:      defaultHeight,
 		isDebug:     false,
@@ -147,18 +124,6 @@ func NewWindow(splats []ply.Splat, opts ...WindowOpt) *Window {
 		w.indices[off+4] = base + 2
 		w.indices[off+5] = base + 3
 	}
-
-	// for r := 1; r <= maxRadius; r++ {
-	// 	r2 := r * r
-	// 	spans := make([]circleSpan, 0, 2*r+1)
-	// 	for dy := -r; dy <= r; dy++ {
-	// 		dxMax := int(math.Sqrt(float64(r2 - dy*dy)))
-	// 		spans = append(spans, circleSpan{dy, -dxMax, dxMax})
-	// 	}
-	// 	w.circleSpans[r] = spans
-	// }
-
-	// w.bins = make([][]int, w.numBins)
 
 	w.colors = make([]byte, len(splats)*3)
 	for i, sp := range splats {
@@ -220,18 +185,19 @@ func NewWindow(splats []ply.Splat, opts ...WindowOpt) *Window {
 	return w
 }
 
-func Open(path string, opts ...WindowOpt) (*Window, error) {
-	file, err := os.ReadFile(path)
+func Open(path string, maxSize int, opts ...WindowOpt) (*Window, error) {
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
+	defer f.Close()
 
-	ply, err := ply.Parse(bytes.NewBuffer(file))
+	plyModel, err := ply.StreamDownsample(f, maxSize)
 	if err != nil {
-		return nil, err
+		panic(err)
 	}
 
-	return NewWindow(ply.Splats, opts...), nil
+	return NewWindow(plyModel.Splats, opts...), nil
 }
 
 func (w *Window) Update() error {
@@ -249,23 +215,15 @@ func (w *Window) Update() error {
 	if inpututil.IsKeyJustPressed(ebiten.KeyC) {
 		w.cullEnabled = !w.cullEnabled
 	}
+	if inpututil.IsKeyJustPressed(ebiten.KeyV) {
+		w.isDebug = !w.isDebug
+	}
 
 	w.ctrl.Update(w.width, w.height)
 	return nil
 }
 
 func (w *Window) Draw(screen *ebiten.Image) {
-	// bounds := screen.Bounds()
-	// sw, sh := bounds.Dx(), bounds.Dy()
-
-	// if w.width != sw || w.height != sh {
-	// 	w.width = sw
-	// 	w.height = sh
-	// 	w.pixels = make([]byte, sw*sh*4)
-	// }
-
-	// clear(w.pixels)
-
 	ptor := w.ctrl.Camera().Prepare(w.width, w.height)
 	if cap(w.projs) < len(w.splats) {
 		w.projs = make([]projected, len(w.splats))
@@ -274,27 +232,6 @@ func (w *Window) Draw(screen *ebiten.Image) {
 	}
 
 	// project
-	// projStart := time.Now()
-	// for i, sp := range w.splats {
-	// 	p := Vec3{sp.Position[0], sp.Position[1], sp.Position[2]}
-	// 	sx, sy, depth, visible := ptor.Project(p)
-	// 	if !visible {
-	// 		w.projs[i] = projected{visible: false}
-	// 		continue
-	// 	}
-	// 	// r := int(w.baseRadius * rScale)
-	// 	// if r < 1 {
-	// 	// 	r = 1
-	// 	// }
-	// 	// if r > maxRadius {
-	// 	// 	r = maxRadius
-	// 	// }
-	// 	w.projs[i] = projected{sx: sx, sy: sy, depth: depth,
-	// 		// radius: int(rScale),
-	// 		visible: true}
-	// }
-	// projTime := time.Since(projStart)
-
 	projStart := time.Now()
 	minZ, maxZ := float32(math.MaxFloat32), float32(-math.MaxFloat32)
 	anyVisible := false
@@ -325,85 +262,8 @@ func (w *Window) Draw(screen *ebiten.Image) {
 		zSpan = 1
 	}
 
-	// TODO can we get rid of bins? it's only used here
-	// maybe combine w smth?
-	// depth
-	// binStart := time.Now()
-	// var minZ, maxZ float32
-	// initialized := false
-	// for _, p := range w.projs {
-	// 	if !p.visible {
-	// 		continue
-	// 	}
-	// 	if !initialized {
-	// 		minZ, maxZ = p.depth, p.depth
-	// 		initialized = true
-	// 		continue
-	// 	}
-	// 	if p.depth < minZ {
-	// 		minZ = p.depth
-	// 	}
-	// 	if p.depth > maxZ {
-	// 		maxZ = p.depth
-	// 	}
-	// }
-	// if !initialized {
-	// 	screen.WritePixels(w.pixels)
-	// 	return
-	// }
-	// zSpan := maxZ - minZ
-	// if zSpan == 0 {
-	// 	zSpan = 1
-	// }
-
-	// for i := range w.bins {
-	// 	w.bins[i] = w.bins[i][:0]
-	// }
-	// for i, p := range w.projs {
-	// 	if !p.visible {
-	// 		continue
-	// 	}
-	// 	b := int((p.depth - minZ) / zSpan * float32(w.numBins))
-	// 	if b >= w.numBins {
-	// 		b = w.numBins - 1
-	// 	}
-	// 	if b < 0 {
-	// 		b = 0
-	// 	}
-	// 	w.bins[b] = append(w.bins[b], i)
-	// }
-	// gridWords := (w.width*w.height + 63) / 64
-	// if cap(w.occupancy) < gridWords {
-	// 	w.occupancy = make([]uint64, gridWords)
-	// } else {
-	// 	w.occupancy = w.occupancy[:gridWords]
-	// 	clear(w.occupancy)
-	// }
-
-	// w.survivors = w.survivors[:0]
-
-	// for b := w.numBins - 1; b >= 0; b-- {
-	// 	for _, i := range w.bins[b] {
-	// 		p := w.projs[i]
-	// 		if p.sx < 0 || p.sx >= w.width || p.sy < 0 || p.sy >= w.height {
-	// 			continue
-	// 		}
-	// 		cell := p.sy*w.width + p.sx
-	// 		word := cell >> 6
-	// 		mask := uint64(1) << uint(cell&63)
-	// 		if w.occupancy[word]&mask != 0 {
-	// 			continue
-	// 		}
-	// 		w.occupancy[word] |= mask
-	// 		w.survivors = append(w.survivors, i)
-	// 	}
-	// }
-
-	// for i, j := 0, len(w.survivors)-1; i < j; i, j = i+1, j-1 {
-	// 	w.survivors[i], w.survivors[j] = w.survivors[j], w.survivors[i]
-	// }
+	// depth bin
 	binStart := time.Now()
-
 	if cap(w.binCounts) < w.numBins {
 		w.binCounts = make([]int, w.numBins)
 	} else {
@@ -506,14 +366,10 @@ func (w *Window) Draw(screen *ebiten.Image) {
 		if w.ctrl == w.fps {
 			modeStr = "fp"
 		}
-		rendererStr := "vertices"
-		// if !w.useVertices {
-		// 	rendererStr = "pixels"
-		// }
 		if time.Since(w.lastDebugUpdate) > 400*time.Millisecond {
 			w.debugStr = fmt.Sprintf(
-				"fps: %.1f\ncam: %s, renderer: %s, cull: %t\ncount: %d, drawn: %d, proj: %s, bin: %s, draw: %s",
-				ebiten.ActualFPS(), modeStr, rendererStr, w.cullEnabled,
+				"fps: %.1f\ncam: %s, cull: %t\ncount: %d, drawn: %d, proj: %s, bin: %s, draw: %s",
+				ebiten.ActualFPS(), modeStr, w.cullEnabled,
 				len(w.splats), len(w.survivors),
 				w.avgProj.Round(time.Microsecond),
 				w.avgBin.Round(time.Microsecond),
@@ -601,66 +457,6 @@ func (w *Window) drawVerticesTriangles(screen *ebiten.Image, ptor Projector) {
 		}
 	}
 }
-
-// func (w *Window) drawVerticesPixels() {
-// 	stride := w.width * 4
-// 	numWorkers := runtime.NumCPU()
-// 	stripH := (w.height + numWorkers - 1) / numWorkers
-
-// 	var wg sync.WaitGroup
-// 	for k := 0; k < numWorkers; k++ {
-// 		yLo := k * stripH
-// 		yHi := yLo + stripH
-// 		if yHi > w.height {
-// 			yHi = w.height
-// 		}
-// 		if yLo >= yHi {
-// 			continue
-// 		}
-// 		wg.Add(1)
-// 		go func(yLo, yHi int) {
-// 			defer wg.Done()
-// 			for _, i := range w.survivors {
-// 				p := w.projs[i]
-// 				if p.sx+p.radius < 0 || p.sx-p.radius >= w.width ||
-// 					p.sy+p.radius < 0 || p.sy-p.radius >= w.height {
-// 					continue
-// 				}
-// 				if p.sy+p.radius < yLo || p.sy-p.radius >= yHi {
-// 					continue
-// 				}
-
-// 				r := w.colors[i*3+0]
-// 				g := w.colors[i*3+1]
-// 				bl := w.colors[i*3+2]
-
-// 				for _, s := range w.circleSpans[p.radius] {
-// 					py := p.sy + s.dy
-// 					if py < yLo || py >= yHi {
-// 						continue
-// 					}
-// 					dxLo, dxHi := s.dxMin, s.dxMax
-// 					if p.sx+dxLo < 0 {
-// 						dxLo = -p.sx
-// 					}
-// 					if p.sx+dxHi >= w.width {
-// 						dxHi = w.width - 1 - p.sx
-// 					}
-// 					rowBase := py * stride
-// 					for dx := dxLo; dx <= dxHi; dx++ {
-// 						idx := rowBase + (p.sx+dx)*4
-// 						pixel := w.pixels[idx : idx+4 : idx+4]
-// 						pixel[0] = r
-// 						pixel[1] = g
-// 						pixel[2] = bl
-// 						pixel[3] = 0xff
-// 					}
-// 				}
-// 			}
-// 		}(yLo, yHi)
-// 	}
-// 	wg.Wait()
-// }
 
 func convertColor(f float32) byte {
 	const shC0 = 0.28209479177387814

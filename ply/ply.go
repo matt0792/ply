@@ -167,6 +167,9 @@ func StreamDownsample(rd io.Reader, n int) (*PLY, error) {
 		return nil, fmt.Errorf("unsupported format encoding: %s", h.Format.Encoding)
 	}
 
+	if n == 0 {
+		n = h.VertexElement
+	}
 	if n > h.VertexElement {
 		n = h.VertexElement
 	}
