@@ -53,7 +53,7 @@ func (o *orbitProjector) ProjectCov(_ Vec3, cov cov3) (float32, float32, float32
 	v10, v11, v12 := o.sinX*o.sinY, o.cosX, -o.sinX*o.cosY
 	// v20, v21, v22 := o.cosX*-o.sinY, -o.sinX, o.cosX*o.cosY
 
-	// Sigma_view = V * Sigma_world * V^T — only need the top-left 2x2,
+	// Sigma_view = V * Sigma_world * V^T - only need the top-left 2x2,
 	// since only rx, ry ever reach the screen.
 	// (row i of V) . Sigma . (row j of V)
 	rowDotSigma := func(a0, a1, a2 float32) (float32, float32, float32) {
@@ -179,9 +179,7 @@ func (f *fpsProjector) ProjectCov(p Vec3, cov cov3) (float32, float32, float32) 
 	r1x, r1y, r1z := rowDotSigma(w10, w11, w12)
 	r2x, r2y, r2z := rowDotSigma(w20, w21, w22)
 
-	// Sigma_view = W * Sigma_world * W^T. Unlike the orthographic orbit camera,
-	// we need the full 3x3 here — the perspective Jacobian below mixes all
-	// three view-space axes, not just the two that reach the screen.
+	// Sigma_view = W * Sigma_world * W^T.
 	s00 := r0x*w00 + r0y*w01 + r0z*w02
 	s01 := r0x*w10 + r0y*w11 + r0z*w12
 	s02 := r0x*w20 + r0y*w21 + r0z*w22
@@ -190,8 +188,7 @@ func (f *fpsProjector) ProjectCov(p Vec3, cov cov3) (float32, float32, float32) 
 	s22 := r2x*w20 + r2y*w21 + r2z*w22
 
 	// Jacobian of the perspective divide, linearized at this splat's own
-	// view-space position — this is what makes covariance splatting under
-	// perspective position-dependent, unlike the orthographic orbit case.
+	// view-space position.
 	invZ := 1.0 / -z2
 	j0 := f.focal * invZ             // d(sx)/d(x2) == d(sy)/d(y2)
 	jx := f.focal * x2 * invZ * invZ // d(sx)/d(z2)
@@ -201,8 +198,7 @@ func (f *fpsProjector) ProjectCov(p Vec3, cov cov3) (float32, float32, float32) 
 	c := j0*j0*s11 + 2*j0*jy*s12 + jy*jy*s22
 	b := j0*j0*s01 + j0*jx*s12 + j0*jy*s02 + jx*jy*s22
 
-	// eigen-decompose the 2x2 symmetric matrix [[a,b],[b,c]] — identical to
-	// the orbit camera's ellipse extraction from here down.
+	// eigen-decompose the 2x2 symmetric matrix [[a,b],[b,c]]
 	trace := a + c
 	det := a*c - b*b
 	disc := float32(math.Sqrt(float64(trace*trace/4 - det)))

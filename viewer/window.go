@@ -42,10 +42,9 @@ type cov3 struct {
 }
 
 type Window struct {
-	splats []ply.Splat
-	pixels []byte
-	colors []byte
-	covs   []cov3
+	colors    []byte
+	positions []Vec3
+	covs      []cov3
 
 	numBins     int
 	sorted      []int
@@ -93,23 +92,23 @@ func WithDebug(isDebug bool) WindowOpt {
 }
 
 func NewWindow(splats []ply.Splat, opts ...WindowOpt) *Window {
-	sw, sh := 640, 480
+	sw, sh := defaultWidth, defaultHeight
 
 	w := &Window{
-		pixels:      make([]byte, sw*sh*4),
-		splats:      splats,
 		numBins:     256,
-		width:       defaultWidth,
-		height:      defaultHeight,
+		width:       sw,
+		height:      sh,
 		isDebug:     false,
 		cullEnabled: true,
+		projs:       make([]projected, len(splats)),
+		positions:   make([]Vec3, len(splats)),
 	}
 
 	for _, opt := range opts {
 		opt(w)
 	}
 
-	w.splatTex = makeCircleTexture(32, true)
+	w.splatTex = makeCircleTexture(32)
 	w.workers = make([]vertexWorker, runtime.NumCPU())
 
 	w.vertices = make([]ebiten.Vertex, maxVerticesPerBatch)
@@ -130,6 +129,8 @@ func NewWindow(splats []ply.Splat, opts ...WindowOpt) *Window {
 		w.colors[i*3+0] = convertColor(sp.Color[0])
 		w.colors[i*3+1] = convertColor(sp.Color[1])
 		w.colors[i*3+2] = convertColor(sp.Color[2])
+
+		w.positions[i] = Vec3{sp.Position[0], sp.Position[1], sp.Position[2]}
 	}
 
 	w.covs = make([]cov3, len(splats))
@@ -170,8 +171,8 @@ func NewWindow(splats []ply.Splat, opts ...WindowOpt) *Window {
 
 		xSpan := maxX - minX
 		ySpan := maxY - minY
-		zoomX := float32(sw) * 0.9 / xSpan
-		zoomY := float32(sh) * 0.9 / ySpan
+		zoomX := float32(w.width) * 0.9 / xSpan
+		zoomY := float32(w.height) * 0.9 / ySpan
 		orbitCam.Zoom = float32(math.Min(float64(zoomX), float64(zoomY)))
 
 		span := float32(math.Max(float64(xSpan), float64(ySpan)))
@@ -225,25 +226,17 @@ func (w *Window) Update() error {
 
 func (w *Window) Draw(screen *ebiten.Image) {
 	ptor := w.ctrl.Camera().Prepare(w.width, w.height)
-	if cap(w.projs) < len(w.splats) {
-		w.projs = make([]projected, len(w.splats))
-	} else {
-		w.projs = w.projs[:len(w.splats)]
-	}
 
 	// project
 	projStart := time.Now()
 	minZ, maxZ := float32(math.MaxFloat32), float32(-math.MaxFloat32)
-	anyVisible := false
-	for i, sp := range w.splats {
-		p := Vec3{sp.Position[0], sp.Position[1], sp.Position[2]}
+	for i, p := range w.positions {
 		sx, sy, depth, visible := ptor.Project(p)
 		if !visible {
 			w.projs[i] = projected{visible: false}
 			continue
 		}
 		w.projs[i] = projected{sx: sx, sy: sy, depth: depth, visible: true}
-		anyVisible = true
 		if depth < minZ {
 			minZ = depth
 		}
@@ -253,10 +246,6 @@ func (w *Window) Draw(screen *ebiten.Image) {
 	}
 	projTime := time.Since(projStart)
 
-	if !anyVisible {
-		screen.WritePixels(w.pixels)
-		return
-	}
 	zSpan := maxZ - minZ
 	if zSpan == 0 {
 		zSpan = 1
@@ -370,7 +359,7 @@ func (w *Window) Draw(screen *ebiten.Image) {
 			w.debugStr = fmt.Sprintf(
 				"fps: %.1f\ncam: %s, cull: %t\ncount: %d, drawn: %d, proj: %s, bin: %s, draw: %s",
 				ebiten.ActualFPS(), modeStr, w.cullEnabled,
-				len(w.splats), len(w.survivors),
+				len(w.positions), len(w.survivors),
 				w.avgProj.Round(time.Microsecond),
 				w.avgBin.Round(time.Microsecond),
 				w.avgDraw.Round(time.Microsecond),
@@ -385,7 +374,6 @@ func (w *Window) Layout(outsideWidth, outsideHeight int) (int, int) {
 	if outsideWidth != w.width || outsideHeight != w.height {
 		w.width = outsideWidth
 		w.height = outsideHeight
-		w.pixels = make([]byte, outsideWidth*outsideHeight*4)
 	}
 	return outsideWidth, outsideHeight
 }
@@ -419,7 +407,7 @@ func (w *Window) drawVerticesTriangles(screen *ebiten.Image, ptor Projector) {
 				g := float32(w.colors[i*3+1]) / 255
 				bl := float32(w.colors[i*3+2]) / 255
 
-				angle, radiusA, radiusB := ptor.ProjectCov(Vec3{w.splats[i].Position[0], w.splats[i].Position[1], w.splats[i].Position[2]}, w.covs[i])
+				angle, radiusA, radiusB := ptor.ProjectCov(w.positions[i], w.covs[i])
 				cosA := float32(math.Cos(float64(angle)))
 				sinA := float32(math.Sin(float64(angle)))
 
@@ -445,7 +433,7 @@ func (w *Window) drawVerticesTriangles(screen *ebiten.Image, ptor Projector) {
 	}
 	wg.Wait()
 
-	for k := 0; k < numWorkers; k++ {
+	for k := range numWorkers {
 		verts := w.workers[k].vertices
 		for start := 0; start < len(verts); start += maxVerticesPerBatch {
 			end := start + maxVerticesPerBatch
@@ -506,7 +494,7 @@ func quatToScaledRotation(rot [4]float32, scale [3]float32) cov3 {
 	}
 }
 
-func makeCircleTexture(size int, soft bool) *ebiten.Image {
+func makeCircleTexture(size int) *ebiten.Image {
 	rgba := image.NewRGBA(image.Rect(0, 0, size, size))
 	center := float64(size-1) / 2
 	radius := float64(size) / 2
