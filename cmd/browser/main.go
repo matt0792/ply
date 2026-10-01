@@ -58,25 +58,3 @@ func readFromPicker() string {
 
 	return filename
 }
-
-// f, err := os.Open("/Users/matthewthompson/Downloads/Winter Garden. Jastrzębia Góra. Poland. LCC PLY 3Dtiles files for your reseaches/scene.ply")
-// if err != nil {
-// 	panic(err)
-// }
-// defer f.Close()
-
-// sampled, err := ply.StreamDownsample(f, 4_000_000)
-// if err != nil {
-// 	panic(err)
-// }
-
-// out, err := os.Create("./testdata/garden4.ply")
-// if err != nil {
-// 	panic(err)
-// }
-// defer out.Close()
-
-// if _, err := sampled.WriteTo(out); err != nil {
-// 	panic(err)
-// }
-// os.Exit(0)
