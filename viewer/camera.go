@@ -2,9 +2,10 @@ package viewer
 
 import "math"
 
-// renderer calls Prepare once per frame to get a Projector holding all values constant across the frame
+// renderer calls Prepare once per frame to get a Projector holding all values constant across the frame.
+// The Projector maps onto a render target renderScale times the size of the screen.
 type Camera interface {
-	Prepare(screenW, screenH int) Projector
+	Prepare(screenW, screenH int, renderScale float32) Projector
 }
 
 // Projector holds a frames worth of precomputed camera state
@@ -25,17 +26,17 @@ type orbitProjector struct {
 	halfW, halfH           float32
 }
 
-func (c *OrbitCamera) Prepare(screenW, screenH int) Projector {
+func (c *OrbitCamera) Prepare(screenW, screenH int, renderScale float32) Projector {
 	return &orbitProjector{
 		cosY:  float32(math.Cos(float64(c.RotY))),
 		sinY:  float32(math.Sin(float64(c.RotY))),
 		cosX:  float32(math.Cos(float64(c.RotX))),
 		sinX:  float32(math.Sin(float64(c.RotX))),
-		zoom:  c.Zoom,
-		panX:  c.PanX,
-		panY:  c.PanY,
-		halfW: float32(screenW) / 2,
-		halfH: float32(screenH) / 2,
+		zoom:  c.Zoom * renderScale,
+		panX:  c.PanX * renderScale,
+		panY:  c.PanY * renderScale,
+		halfW: float32(screenW) * renderScale / 2,
+		halfH: float32(screenH) * renderScale / 2,
 	}
 }
 
@@ -105,7 +106,7 @@ type fpsProjector struct {
 	halfW, halfH       int
 }
 
-func (c *FPSCamera) Prepare(screenW, screenH int) Projector {
+func (c *FPSCamera) Prepare(screenW, screenH int, renderScale float32) Projector {
 	return &fpsProjector{
 		posX:         c.Pos.X,
 		posY:         c.Pos.Y,
@@ -114,10 +115,10 @@ func (c *FPSCamera) Prepare(screenW, screenH int) Projector {
 		cosYaw:       float32(math.Cos(float64(c.Yaw))),
 		sinPitch:     float32(math.Sin(float64(c.Pitch))),
 		cosPitch:     float32(math.Cos(float64(c.Pitch))),
-		focal:        float32(screenH) / (2 * float32(math.Tan(float64(c.FOV)/2))),
+		focal:        float32(screenH) * renderScale / (2 * float32(math.Tan(float64(c.FOV)/2))),
 		negNearPlane: -c.NearPlane,
-		halfW:        screenW / 2,
-		halfH:        screenH / 2,
+		halfW:        int(float32(screenW)*renderScale) / 2,
+		halfH:        int(float32(screenH)*renderScale) / 2,
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand/v2"
 	"strconv"
 	"strings"
@@ -101,7 +102,7 @@ func Parse(rd io.Reader) (*PLY, error) {
 	}, nil
 }
 
-func StreamDownsample(rd io.Reader, n int) (*PLY, error) {
+func StreamDownsample(rd io.Reader, n int, minOpacity float32) (*PLY, error) {
 	reader := bufio.NewReader(rd)
 
 	h := Header{
@@ -180,6 +181,7 @@ func StreamDownsample(rd io.Reader, n int) (*PLY, error) {
 	reservoir := make([]Splat, 0, n)
 	splatBuffer := make([]byte, stride)
 
+	kept := 0
 	for i := 0; i < h.VertexElement; i++ {
 		_, err := io.ReadFull(reader, splatBuffer)
 		if err != nil {
@@ -188,12 +190,19 @@ func StreamDownsample(rd io.Reader, n int) (*PLY, error) {
 
 		splat := parseSplat(splatBuffer, offsets, isLittleEndian)
 
-		if i < n {
+		// opacity is stored as a logit
+		opacity := 1 / (1 + float32(math.Exp(float64(-splat.Opacity))))
+		if opacity < minOpacity {
+			continue
+		}
+		kept++
+
+		if len(reservoir) < n {
 			reservoir = append(reservoir, splat)
 			continue
 		}
 
-		j := rand.IntN(i + 1)
+		j := rand.IntN(kept)
 		if j < n {
 			reservoir[j] = splat
 		}

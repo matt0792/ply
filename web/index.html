@@ -1,0 +1,39 @@
+<!doctype html>
+<html>
+    <head>
+        <meta charset="utf-8" />
+        <style>
+            html,
+            body {
+                margin: 0;
+                height: 100%;
+                background: #000;
+            }
+        </style>
+        <script src="wasm_exec.js"></script>
+    </head>
+    <body>
+        <script>
+            const go = new Go();
+
+            WebAssembly.instantiateStreaming(
+                fetch("ply.wasm"),
+                go.importObject,
+            ).then((result) => {
+                go.run(result.instance).then(() => parent.postMessage("ply-exited", location.origin));
+                parent.postMessage("ply-ready", location.origin);
+            });
+
+            document.addEventListener("mousedown", () => {
+                if (window.plyWantsPointerLock && !document.pointerLockElement) {
+                    document.querySelector("canvas").requestPointerLock();
+                }
+            });
+
+            window.addEventListener("message", (e) => {
+                if (e.origin !== location.origin) return;
+                loadPly(new Uint8Array(e.data));
+            });
+        </script>
+    </body>
+</html>

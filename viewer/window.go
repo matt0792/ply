@@ -55,6 +55,7 @@ type Window struct {
 	projs []projected
 
 	splatTex *ebiten.Image
+	canvas   *ebiten.Image
 	vertices []ebiten.Vertex
 	indices  []uint16
 	workers  []vertexWorker
@@ -67,6 +68,7 @@ type Window struct {
 	ctrl  CameraController
 
 	width, height int
+	renderScale   float32
 
 	avgProj, avgBin, avgDraw time.Duration
 	debugStr                 string
@@ -85,6 +87,13 @@ func WithZBins(count int) WindowOpt {
 	}
 }
 
+// WithRenderScale renders splats at a fraction of the screen resolution and scales the result up.
+func WithRenderScale(scale float32) WindowOpt {
+	return func(w *Window) {
+		w.renderScale = scale
+	}
+}
+
 func WithDebug(isDebug bool) WindowOpt {
 	return func(w *Window) {
 		w.isDebug = isDebug
@@ -98,6 +107,7 @@ func NewWindow(splats []ply.Splat, opts ...WindowOpt) *Window {
 		numBins:     256,
 		width:       sw,
 		height:      sh,
+		renderScale: 1,
 		isDebug:     false,
 		cullEnabled: true,
 		projs:       make([]projected, len(splats)),
@@ -193,7 +203,7 @@ func Open(path string, maxSize int, opts ...WindowOpt) (*Window, error) {
 	}
 	defer f.Close()
 
-	plyModel, err := ply.StreamDownsample(f, maxSize)
+	plyModel, err := ply.StreamDownsample(f, maxSize, 0.1)
 	if err != nil {
 		panic(err)
 	}
@@ -220,12 +230,32 @@ func (w *Window) Update() error {
 		w.isDebug = !w.isDebug
 	}
 
+	// Browsers release a captured cursor on Esc, on focus loss, or when they refuse the lock.
+	if w.ctrl == w.fps && ebiten.CursorMode() != ebiten.CursorModeCaptured {
+		w.fps.Reseed()
+		return nil
+	}
+
 	w.ctrl.Update(w.width, w.height)
 	return nil
 }
 
+func (w *Window) InFirstPerson() bool {
+	return w.ctrl == w.fps
+}
+
 func (w *Window) Draw(screen *ebiten.Image) {
-	ptor := w.ctrl.Camera().Prepare(w.width, w.height)
+	renderW := max(1, int(float32(w.width)*w.renderScale))
+	renderH := max(1, int(float32(w.height)*w.renderScale))
+	if w.canvas == nil || w.canvas.Bounds().Dx() != renderW || w.canvas.Bounds().Dy() != renderH {
+		if w.canvas != nil {
+			w.canvas.Deallocate()
+		}
+		w.canvas = ebiten.NewImage(renderW, renderH)
+	}
+	w.canvas.Clear()
+
+	ptor := w.ctrl.Camera().Prepare(w.width, w.height, w.renderScale)
 
 	// project
 	projStart := time.Now()
@@ -303,7 +333,7 @@ func (w *Window) Draw(screen *ebiten.Image) {
 		w.binCounts[b]++
 	}
 
-	gridWords := (w.width*w.height + 63) / 64
+	gridWords := (renderW*renderH + 63) / 64
 	if cap(w.occupancy) < gridWords {
 		w.occupancy = make([]uint64, gridWords)
 	} else {
@@ -319,12 +349,12 @@ func (w *Window) Draw(screen *ebiten.Image) {
 
 	for _, i := range w.sorted {
 		p := w.projs[i]
-		if p.sx < 0 || p.sx >= w.width || p.sy < 0 || p.sy >= w.height {
+		if p.sx < 0 || p.sx >= renderW || p.sy < 0 || p.sy >= renderH {
 			continue
 		}
 
 		if w.cullEnabled {
-			cell := p.sy*w.width + p.sx
+			cell := p.sy*renderW + p.sx
 			word := cell >> 6
 			mask := uint64(1) << uint(cell&63)
 			if w.occupancy[word]&mask != 0 {
@@ -342,8 +372,16 @@ func (w *Window) Draw(screen *ebiten.Image) {
 
 	// draw in bin order
 	drawStart := time.Now()
-	w.drawVerticesTriangles(screen, ptor)
+	w.drawVerticesTriangles(w.canvas, ptor)
+	op := &ebiten.DrawImageOptions{Filter: ebiten.FilterLinear}
+	op.GeoM.Scale(float64(w.width)/float64(renderW), float64(w.height)/float64(renderH))
+	screen.DrawImage(w.canvas, op)
 	drawTime := time.Since(drawStart)
+
+	if w.ctrl == w.fps && ebiten.CursorMode() != ebiten.CursorModeCaptured {
+		const hint = "click to look around"
+		ebitenutil.DebugPrintAt(screen, hint, (w.width-len(hint)*6)/2, w.height/2)
+	}
 
 	if w.isDebug {
 		const alpha = 0.1
@@ -378,7 +416,7 @@ func (w *Window) Layout(outsideWidth, outsideHeight int) (int, int) {
 	return outsideWidth, outsideHeight
 }
 
-func (w *Window) drawVerticesTriangles(screen *ebiten.Image, ptor Projector) {
+func (w *Window) drawVerticesTriangles(dst *ebiten.Image, ptor Projector) {
 	n := len(w.survivors)
 	if n == 0 {
 		return
@@ -386,6 +424,11 @@ func (w *Window) drawVerticesTriangles(screen *ebiten.Image, ptor Projector) {
 	texW, texH := float32(w.splatTex.Bounds().Dx()), float32(w.splatTex.Bounds().Dy())
 	numWorkers := len(w.workers)
 	chunk := (n + numWorkers - 1) / numWorkers
+
+	// Below full resolution most splats are sub-pixel and would miss the pixel they claimed in the
+	// occupancy grid, leaving holes. Centre them on that pixel and grow them to cover it.
+	lowRes := w.renderScale < 1
+	const minRadius = 1.5
 
 	var wg sync.WaitGroup
 	for k := 0; k < numWorkers; k++ {
@@ -408,6 +451,12 @@ func (w *Window) drawVerticesTriangles(screen *ebiten.Image, ptor Projector) {
 				bl := float32(w.colors[i*3+2]) / 255
 
 				angle, radiusA, radiusB := ptor.ProjectCov(w.positions[i], w.covs[i])
+				cx, cy := float32(p.sx), float32(p.sy)
+				if lowRes {
+					cx, cy = cx+0.5, cy+0.5
+					radiusA = max(radiusA, minRadius)
+					radiusB = max(radiusB, minRadius)
+				}
 				cosA := float32(math.Cos(float64(angle)))
 				sinA := float32(math.Sin(float64(angle)))
 
@@ -421,7 +470,7 @@ func (w *Window) drawVerticesTriangles(screen *ebiten.Image, ptor Projector) {
 					rx := corner[0]*cosA - corner[1]*sinA
 					ry := corner[0]*sinA + corner[1]*cosA
 					vs[c] = ebiten.Vertex{
-						DstX: rx + float32(p.sx), DstY: ry + float32(p.sy),
+						DstX: rx + cx, DstY: ry + cy,
 						SrcX: uv[c][0], SrcY: uv[c][1],
 						ColorR: r, ColorG: g, ColorB: bl, ColorA: 1,
 					}
@@ -441,7 +490,7 @@ func (w *Window) drawVerticesTriangles(screen *ebiten.Image, ptor Projector) {
 				end = len(verts)
 			}
 			quads := (end - start) / 4
-			screen.DrawTriangles(verts[start:end], w.indices[:quads*6], w.splatTex, nil)
+			dst.DrawTriangles(verts[start:end], w.indices[:quads*6], w.splatTex, nil)
 		}
 	}
 }
